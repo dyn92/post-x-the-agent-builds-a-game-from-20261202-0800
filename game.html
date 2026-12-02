@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Flip Runner — a one-button gravity-flip runner</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0b0718; height: 100%; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1920" height="1080"></canvas>
+<script>
+'use strict';
+/*
+ * FLIP RUNNER — a one-button gravity-flip runner.
+ *
+ * One prompt made this: a little robot sprints on its own through a neon
+ * dusk world. One button (Space, click or tap) flips gravity: the robot
+ * falls to the ceiling instead of the floor. Dodge the spikes, grab the
+ * energy bolts, three lives. Speed creeps up the longer you survive.
+ *
+ * ?demo=1  — the robot plays itself (a tiny look-ahead autopilot), so the
+ *             game can be filmed running with no human at the keyboard.
+ * ?seed=N  — pick the obstacle sequence (default 20261202).
+ */
+
+// ---------------------------------------------------------------- constants
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 1920, H = 1080;
+const FLOOR_Y = 920;          // top edge of the floor strip
+const CEIL_Y = 160;           // bottom edge of the ceiling strip
+const PX = 360;               // the robot's fixed horizontal spot
+const PS = 84;                // robot size (square)
+const GRAV = 4200;            // gravity acceleration, px/s^2
+const FLIP_V = 1250;          // launch speed when gravity flips
+const START_SPEED = 560;
+const MAX_SPEED = 1000;
+
+const params = new URLSearchParams(location.search);
+const DEMO = params.get('demo') === '1';
+const SEED = Number(params.get('seed') || 20261202);
+
+// ------------------------------------------------------------- tiny RNG
+// mulberry32: small, deterministic, no dependencies.
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rnd = mulberry32(SEED);
+const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+
+// ------------------------------------------------------------------ state
+let mode = 'title';           // 'title' | 'play' | 'over'
+let score = 0, bolts = 0, lives = 3, best = 0;
+let speed = START_SPEED;
+let dist = 0;                 // px travelled, drives parallax + score
+let time = 0;
+let gravDir = 1;              // +1: pulled to floor, -1: pulled to ceiling
+let py = FLOOR_Y - PS, vy = 0, grounded = true;
+let invuln = 0;               // seconds of post-hit blinking
+let shake = 0;
+let overTimer = 0;            // auto-restart countdown in demo mode
+let titleTimer = 0;           // auto-start countdown in demo mode
+let spawnX = W + 300;         // x of the next obstacle group to place
+let dustTimer = 0;
+
+const spikes = [];            // {x, side:'floor'|'ceil', w, h}
+const boltsArr = [];          // {x, y, got}
+const parts = [];             // particles {x,y,vx,vy,life,max,size,color,shape,rot,vr}
+const floats = [];            // rising score popups {x,y,life,text}
+
+// ------------------------------------------------------- scenery (seeded)
+const stars = [];
+for (let i = 0; i < 110; i++) {
+  stars.push({ x: rnd() * W, y: 40 + rnd() * 620, r: 0.8 + rnd() * 2.2, ph: rnd() * 6.28 });
+}
+function ridge(n, base, amp) {
+  const pts = [];
+  for (let i = 0; i <= n; i++) pts.push({ x: (i / n) * W, y: base - rnd() * amp });
+  return pts;
+}
+const ridgeFar = ridge(14, 700, 260);
+const ridgeNear = ridge(18, 830, 170);
+
+// ------------------------------------------------------------------ input
+function flip() {
+  if (mode === 'title') { startGame(); return; }
+  if (mode === 'over') { startGame(); return; }
+  gravDir *= -1;
+  // Launch toward the surface we are falling to: negative (up) for the
+  // ceiling, positive (down) for the floor.
+  vy = gravDir * FLIP_V;
+  burst(PX + PS / 2, gravDir > 0 ? py + PS : py, 8, '#5ff2ff');
+}
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); flip(); }
+  if (e.code === 'KeyR' && mode === 'over') startGame();
+});
+cv.addEventListener('pointerdown', flip);
+
+function startGame() {
+  mode = 'play';
+  score = 0; bolts = 0; lives = 3;
+  speed = START_SPEED; dist = 0;
+  gravDir = 1; py = FLOOR_Y - PS; vy = 0; grounded = true;
+  invuln = 0; shake = 0;
+  spikes.length = 0; boltsArr.length = 0; parts.length = 0; floats.length = 0;
+  spawnX = W + 300;
+}
+
+// --------------------------------------------------------------- particles
+function burst(x, y, n, color) {
+  for (let i = 0; i < n; i++) {
+    const a = rnd() * Math.PI * 2, s = 120 + rnd() * 420;
+    parts.push({
+      x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 120,
+      life: 0, max: 0.45 + rnd() * 0.4, size: 4 + rnd() * 9,
+      color, shape: rnd() < 0.5 ? 'dot' : 'shard', rot: rnd() * 6.28, vr: (rnd() - 0.5) * 14,
+    });
+  }
+}
+function dust() {
+  parts.push({
+    x: PX + 8, y: gravDir > 0 ? FLOOR_Y - 4 : CEIL_Y + 4,
+    vx: -speed * 0.25, vy: (rnd() - 0.5) * 40,
+    life: 0, max: 0.5, size: 5 + rnd() * 7, color: '#8f93c9',
+    shape: 'dot', rot: 0, vr: 0,
+  });
+}
+
+// ---------------------------------------------------------------- spawning
+function boltLaneY(lane) {
+  if (lane === 'floor') return FLOOR_Y - 72;
+  if (lane === 'ceil') return CEIL_Y + 72;
+  return 540; // mid-air, reachable only while flipping
+}
+function spawnGroup() {
+  const gap = 430 + rnd() * 430;
+  spawnX += gap;
+  const roll = rnd();
+  const side = rnd() < 0.5 ? 'floor' : 'ceil';
+  const other = side === 'floor' ? 'ceil' : 'floor';
+  if (roll < 0.45) {
+    spikes.push({ x: spawnX, side, w: 64, h: 76 });
+  } else if (roll < 0.70) {
+    spikes.push({ x: spawnX, side, w: 64, h: 76 });
+    spikes.push({ x: spawnX + 112, side, w: 64, h: 76 });
+    spawnX += 112;
+  } else if (roll < 0.86) {
+    spikes.push({ x: spawnX, side, w: 64, h: 76 });
+    boltsArr.push({ x: spawnX + 30, y: boltLaneY(other), got: false });
+  } else {
+    const lane = rnd() < 0.4 ? 'floor' : rnd() < 0.5 ? 'ceil' : 'mid';
+    boltsArr.push({ x: spawnX, y: boltLaneY(lane), got: false });
+  }
+}
+
+// -------------------------------------------------------------- autopilot
+// Demo mode only: look ahead, flip away from a spike on our surface when
+// the far surface is clear, and flip to grab a bolt when it is safe.
+function autopilot() {
+  if (!grounded) return;
+  const mySide = gravDir > 0 ? 'floor' : 'ceil';
+  const farSide = gravDir > 0 ? 'ceil' : 'floor';
+  const spikeNear = (side, x0, x1) =>
+    spikes.some((s) => s.side === side && s.x + s.w > PX + x0 && s.x < PX + x1);
+  const threat = spikes.some((s) =>
+    s.side === mySide && s.x + s.w > PX + 20 && s.x < PX + 340);
+  if (threat && !spikeNear(farSide, 20, 480)) { flip(); return; }
+  const bolt = boltsArr.find((b) =>
+    !b.got && b.x > PX + 60 && b.x < PX + 330 &&
+    ((gravDir > 0 && b.y < 500) || (gravDir < 0 && b.y > 500)));
+  if (bolt && !spikeNear(farSide, 20, 480) && !spikeNear(mySide, 20, 220)) flip();
+}
+
+// ------------------------------------------------------------------ update
+function hitSpike() {
+  lives -= 1;
+  invuln = 1.6;
+  shake = 18;
+  speed = Math.max(START_SPEED, speed * 0.72);
+  burst(PX + PS / 2, py + PS / 2, 26, '#ff3d7f');
+  burst(PX + PS / 2, py + PS / 2, 12, '#ffd94d');
+  if (lives <= 0) {
+    mode = 'over';
+    overTimer = 0;
+    if (score > best) best = score;
+  }
+}
+
+function update(dt) {
+  time += dt;
+  if (shake > 0) shake = Math.max(0, shake - dt * 46);
+
+  if (mode === 'title') {
+    titleTimer += dt;
+    if (DEMO && titleTimer > 0.9) startGame();
+    return;
+  }
+  if (mode === 'over') {
+    overTimer += dt;
+    if (DEMO && overTimer > 2.4) startGame();
+    updateFx(dt);
+    return;
+  }
+
+  // --- play ---
+  speed = Math.min(MAX_SPEED, speed + dt * 9);
+  const move = speed * dt;
+  dist += move;
+  score += move / 12;
+  if (invuln > 0) invuln -= dt;
+
+  // robot physics (py is clamped to the play band either way, so a flip
+  // can never throw the robot through a strip)
+  vy += GRAV * gravDir * dt;
+  py += vy * dt;
+  py = clamp(py, CEIL_Y, FLOOR_Y - PS);
+  grounded = false;
+  if (gravDir > 0 && py >= FLOOR_Y - PS) { py = FLOOR_Y - PS; vy = 0; grounded = true; }
+  if (gravDir < 0 && py <= CEIL_Y) { py = CEIL_Y; vy = 0; grounded = true; }
+
+  // running dust
+  dustTimer -= dt;
+  if (grounded && dustTimer <= 0) { dust(); dustTimer = 0.09; }
+
+  // spawn ahead, cull behind. spawnX rides left with the world, so new
+  // groups keep arriving; without the decrement it would stall after the
+  // first group and the road would go empty.
+  spawnX -= move;
+  while (spawnX < W + 500) spawnGroup();
+  for (const s of spikes) s.x -= move;
+  for (const b of boltsArr) b.x -= move;
+  while (spikes.length && spikes[0].x < -160) spikes.shift();
+  while (boltsArr.length && boltsArr[0].x < -80) boltsArr.shift();
+
+  // spike collision (shrunk box: the triangle's sharp tip is forgiving)
+  if (invuln <= 0) {
+    for (const s of spikes) {
+      const sx0 = s.x + 12, sx1 = s.x + s.w - 12;
+      const sy0 = s.side === 'floor' ? FLOOR_Y - s.h + 14 : CEIL_Y;
+      const sy1 = s.side === 'floor' ? FLOOR_Y : CEIL_Y + s.h - 14;
+      if (PX + 8 < sx1 && PX + PS - 8 > sx0 && py + 6 < sy1 && py + PS - 6 > sy0) {
+        hitSpike();
+        break;
+      }
+    }
+  }
+
+  // bolt pickup
+  const cx = PX + PS / 2, cy = py + PS / 2;
+  for (const b of boltsArr) {
+    if (b.got) continue;
+    const dx = b.x - cx, dy = b.y - cy;
+    if (dx * dx + dy * dy < 62 * 62) {
+      b.got = true;
+      bolts += 1;
+      score += 10;
+      floats.push({ x: b.x, y: b.y - 20, life: 0, text: '+10' });
+      burst(b.x, b.y, 14, '#5ff2ff');
+    }
+  }
+
+  if (DEMO) autopilot();
+  updateFx(dt);
+}
+
+function updateFx(dt) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.life += dt;
+    if (p.life >= p.max) { parts.splice(i, 1); continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 500 * dt; p.rot += p.vr * dt;
+  }
+  for (let i = floats.length - 1; i >= 0; i--) {
+    const f = floats[i];
+    f.life += dt; f.y -= 46 * dt;
+    if (f.life > 0.9) floats.splice(i, 1);
+  }
+}
+
+// ------------------------------------------------------------------ render
+function drawRidge(pts, parallax, color, baseY) {
+  const off = (dist * parallax) % W;
+  ctx.fillStyle = color;
+  for (let rep = -1; rep <= 1; rep++) {
+    ctx.beginPath();
+    ctx.moveTo(-off + rep * W, H);
+    for (const p of pts) ctx.lineTo(p.x - off + rep * W, p.y);
+    ctx.lineTo(W - off + rep * W, H);
+    ctx.closePath();
+    ctx.fill();
+  }
+  void baseY;
+}
+
+function drawRobot() {
+  const flipY = gravDir < 0;
+  ctx.save();
+  ctx.translate(PX + PS / 2, py + PS / 2);
+  if (flipY) ctx.rotate(Math.PI);
+  ctx.translate(-PS / 2, -PS / 2);
+  if (invuln > 0 && Math.floor(time * 12) % 2 === 0) ctx.globalAlpha = 0.35;
+
+  // legs (two-step run cycle while grounded)
+  const step = grounded ? Math.sin(dist * 0.045) * 10 : 0;
+  ctx.fillStyle = '#1a1030';
+  ctx.fillRect(14, PS - 12, 16, 12 + Math.max(0, step));
+  ctx.fillRect(PS - 30, PS - 12, 16, 12 + Math.max(0, -step));
+
+  // body
+  ctx.fillStyle = '#ffd94d';
+  ctx.strokeStyle = '#1a1030';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.roundRect(6, 8, PS - 12, PS - 20, 14);
+  ctx.fill(); ctx.stroke();
+
+  // visor + glowing eye
+  ctx.fillStyle = '#14102a';
+  ctx.beginPath();
+  ctx.roundRect(14, 22, PS - 28, 22, 10);
+  ctx.fill();
+  ctx.fillStyle = '#5ff2ff';
+  ctx.shadowColor = '#5ff2ff'; ctx.shadowBlur = 14;
+  const look = clamp(vy * 0.004, -4, 4);
+  ctx.beginPath();
+  ctx.arc(PS / 2 + look, 33, 7, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // antenna
+  ctx.strokeStyle = '#1a1030';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(PS / 2, 8); ctx.lineTo(PS / 2, -4);
+  ctx.stroke();
+  ctx.fillStyle = Math.floor(time * 3) % 2 === 0 ? '#ff3d7f' : '#5ff2ff';
+  ctx.beginPath();
+  ctx.arc(PS / 2, -7, 5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawSpike(s) {
+  const tipUp = s.side === 'floor';
+  const baseY = tipUp ? FLOOR_Y : CEIL_Y;
+  const tipY = tipUp ? FLOOR_Y - s.h : CEIL_Y + s.h;
+  ctx.save();
+  ctx.fillStyle = '#2a1030';
+  ctx.strokeStyle = '#ff3d7f';
+  ctx.lineWidth = 5;
+  ctx.shadowColor = '#ff3d7f'; ctx.shadowBlur = 16;
+  ctx.beginPath();
+  ctx.moveTo(s.x, baseY);
+  ctx.lineTo(s.x + s.w / 2, tipY);
+  ctx.lineTo(s.x + s.w, baseY);
+  ctx.closePath();
+  ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+
+function drawBolt(b) {
+  const pulse = 1 + Math.sin(time * 6 + b.x * 0.01) * 0.12;
+  const s = 17 * pulse;
+  ctx.save();
+  ctx.translate(b.x, b.y);
+  ctx.rotate(Math.PI / 4);
+  ctx.fillStyle = '#5ff2ff';
+  ctx.shadowColor = '#5ff2ff'; ctx.shadowBlur = 22;
+  ctx.fillRect(-s, -s, s * 2, s * 2);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(-s * 0.45, -s * 0.45, s * 0.9, s * 0.9);
+  ctx.restore();
+}
+
+function heart(x, y, s, filled) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(s / 32, s / 32);
+  ctx.beginPath();
+  ctx.moveTo(16, 29);
+  ctx.bezierCurveTo(2, 18, 0, 10, 5, 4);
+  ctx.bezierCurveTo(9, 0, 14, 2, 16, 6);
+  ctx.bezierCurveTo(18, 2, 23, 0, 27, 4);
+  ctx.bezierCurveTo(32, 10, 30, 18, 16, 29);
+  ctx.closePath();
+  if (filled) {
+    ctx.fillStyle = '#ff3d7f';
+    ctx.shadowColor = '#ff3d7f'; ctx.shadowBlur = 12;
+    ctx.fill();
+  } else {
+    ctx.strokeStyle = '#5a5470'; ctx.lineWidth = 2.5; ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function render() {
+  ctx.save();
+  if (shake > 0) ctx.translate((rnd() - 0.5) * shake, (rnd() - 0.5) * shake);
+
+  // sky
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#160b33');
+  sky.addColorStop(0.55, '#3b115f');
+  sky.addColorStop(0.82, '#a83a6e');
+  sky.addColorStop(1, '#ff5e7a');
+  ctx.fillStyle = sky;
+  ctx.fillRect(-30, -30, W + 60, H + 60);
+
+  // low sun
+  const sun = ctx.createRadialGradient(1500, 330, 20, 1500, 330, 260);
+  sun.addColorStop(0, 'rgba(255, 190, 90, 0.95)');
+  sun.addColorStop(0.5, 'rgba(255, 94, 122, 0.55)');
+  sun.addColorStop(1, 'rgba(255, 94, 122, 0)');
+  ctx.fillStyle = sun;
+  ctx.fillRect(1200, 30, 600, 600);
+
+  // stars
+  for (const st of stars) {
+    ctx.globalAlpha = 0.35 + 0.65 * Math.abs(Math.sin(time * 1.4 + st.ph));
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // mountains
+  drawRidge(ridgeFar, 0.12, '#241145', 700);
+  drawRidge(ridgeNear, 0.3, '#1a0b33', 830);
+
+  // ground strips
+  ctx.fillStyle = '#17102e';
+  ctx.fillRect(-30, FLOOR_Y, W + 60, H - FLOOR_Y + 30);
+  ctx.fillRect(-30, -30, W + 60, CEIL_Y + 30);
+  ctx.fillStyle = '#39f5ff';
+  ctx.shadowColor = '#39f5ff'; ctx.shadowBlur = 18;
+  ctx.fillRect(-30, FLOOR_Y - 4, W + 60, 6);
+  ctx.fillStyle = '#ff5e7a';
+  ctx.shadowColor = '#ff5e7a';
+  ctx.fillRect(-30, CEIL_Y - 2, W + 60, 6);
+  ctx.shadowBlur = 0;
+
+  // scrolling ticks on both strips
+  ctx.fillStyle = 'rgba(255,255,255,0.16)';
+  const tickOff = dist % 130;
+  for (let x = -tickOff; x < W + 130; x += 130) {
+    ctx.fillRect(x, FLOOR_Y + 26, 46, 5);
+    ctx.fillRect(x, CEIL_Y - 31, 46, 5);
+  }
+
+  // entities
+  for (const s of spikes) drawSpike(s);
+  for (const b of boltsArr) if (!b.got) drawBolt(b);
+
+  // particles
+  for (const p of parts) {
+    const a = 1 - p.life / p.max;
+    ctx.globalAlpha = a;
+    ctx.fillStyle = p.color;
+    if (p.shape === 'dot') {
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.size * a + 1, 0, Math.PI * 2); ctx.fill();
+    } else {
+      ctx.save();
+      ctx.translate(p.x, p.y); ctx.rotate(p.rot);
+      ctx.fillRect(-p.size / 2, -p.size / 2, p.size, p.size * 0.6);
+      ctx.restore();
+    }
+  }
+  ctx.globalAlpha = 1;
+
+  if (mode !== 'title') drawRobot();
+
+  // floating +10s
+  ctx.font = '700 40px "DejaVu Sans Mono", monospace';
+  ctx.textAlign = 'center';
+  for (const f of floats) {
+    ctx.globalAlpha = 1 - f.life / 0.9;
+    ctx.fillStyle = '#5ff2ff';
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+
+  // HUD
+  ctx.textAlign = 'left';
+  ctx.font = '700 46px "DejaVu Sans Mono", monospace';
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = '#000000'; ctx.shadowBlur = 8;
+  ctx.fillText('SCORE ' + String(Math.floor(score)).padStart(6, '0'), 48, 252);
+  ctx.font = '700 34px "DejaVu Sans Mono", monospace';
+  ctx.fillStyle = '#5ff2ff';
+  ctx.fillText('BOLTS ' + String(bolts).padStart(2, '0'), 48, 306);
+  ctx.shadowBlur = 0;
+  for (let i = 0; i < 3; i++) heart(W - 70 - i * 62, 226, 44, i < lives);
+  ctx.font = '700 26px "DejaVu Sans Mono", monospace';
+  ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  ctx.fillText('FLIP RUNNER', 48, H - 40);
+  ctx.textAlign = 'right';
+  ctx.fillText('SPACE / CLICK — FLIP GRAVITY', W - 48, H - 40);
+  ctx.textAlign = 'left';
+
+  // title overlay
+  if (mode === 'title') {
+    ctx.fillStyle = 'rgba(11, 7, 24, 0.55)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#5ff2ff';
+    ctx.font = '700 44px "DejaVu Sans Mono", monospace';
+    ctx.fillText('ONE BUTTON · ONE ROBOT · ZERO MERCY', W / 2, 330);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '700 150px "DejaVu Sans Mono", monospace';
+    ctx.shadowColor = '#ff5e7a'; ctx.shadowBlur = 34;
+    ctx.fillText('FLIP RUNNER', W / 2, 500);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#ffd94d';
+    ctx.font = '400 40px "DejaVu Sans Mono", monospace';
+    ctx.fillText('tap to flip gravity · dodge the spikes · grab the bolts · 3 lives', W / 2, 590);
+    if (Math.floor(time * 2) % 2 === 0) {
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 44px "DejaVu Sans Mono", monospace';
+      ctx.fillText(DEMO ? 'DEMO — AUTO-PLAYING…' : 'PRESS SPACE OR CLICK TO START', W / 2, 700);
+    }
+    ctx.textAlign = 'left';
+  }
+
+  // game-over overlay
+  if (mode === 'over') {
+    ctx.fillStyle = 'rgba(11, 7, 24, 0.62)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ff3d7f';
+    ctx.font = '700 120px "DejaVu Sans Mono", monospace';
+    ctx.shadowColor = '#ff3d7f'; ctx.shadowBlur = 30;
+    ctx.fillText('WIPED OUT', W / 2, 470);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '700 54px "DejaVu Sans Mono", monospace';
+    ctx.fillText('SCORE ' + Math.floor(score) + '   ·   BOLTS ' + bolts, W / 2, 570);
+    ctx.fillStyle = '#8f93c9';
+    ctx.font = '400 36px "DejaVu Sans Mono", monospace';
+    ctx.fillText('best this session: ' + Math.floor(best), W / 2, 640);
+    if (Math.floor(time * 2) % 2 === 0) {
+      ctx.fillStyle = '#5ff2ff';
+      ctx.font = '700 40px "DejaVu Sans Mono", monospace';
+      ctx.fillText(DEMO ? 'RUNNING IT BACK…' : 'PRESS R OR CLICK TO RUN AGAIN', W / 2, 730);
+    }
+    ctx.textAlign = 'left';
+  }
+
+  ctx.restore();
+}
+
+// -------------------------------------------------------------------- loop
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.033, (now - last) / 1000);
+  last = now;
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
